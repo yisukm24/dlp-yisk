@@ -17,7 +17,7 @@ def sound_alert():
         pass
 
 
-def christmas_melody():
+def christmas_melody(stop_event=None):
     try:
         import winsound
 
@@ -51,12 +51,14 @@ def christmas_melody():
         choosen_chrmdy = random.choice(christmas_mdy)
 
         for freq, duration in choosen_chrmdy:
+            if stop_event is not None and stop_event.is_set():
+                break
             winsound.Beep(freq, duration)
     except Exception:
         pass
 
 
-def birthday_melody():
+def birthday_melody(stop_event=None):
     try:
         import winsound
         notes = [
@@ -66,14 +68,16 @@ def birthday_melody():
             (466, 280), (467, 280), (440, 500), (349, 500), (392, 500), (349, 1000)
         ]
         for freq, duration in notes:
+            if stop_event is not None and stop_event.is_set():
+                break
             winsound.Beep(freq, int(duration * 1.25))
     except Exception:
         pass
 
 
-def check_and_play_event_melody(birth_d: int, birth_m: int):
+def check_and_play_event_melody(birth_d: int, birth_m: int, stop_event=None):
     now = datetime.datetime.now()
     if now.day == birth_d and now.month == birth_m:
-        birthday_melody()
+        birthday_melody(stop_event=stop_event)
     elif now.month == 12:
-        christmas_melody()
+        christmas_melody(stop_event=stop_event)
