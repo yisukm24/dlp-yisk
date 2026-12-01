@@ -24,7 +24,7 @@ DOWNLOAD_ARGS = IDENTITY_ARGS + [
     "--no-mtime"
 ]
 
-SPEED_PATTERN = re.compile(r'at\s+([0-9.]+[kMG]b/s)')
+SPEED_PATTERN = re.compile(r'at\s+([0-9.]+(?:[kKMGT]?i?[Bb])/s)')
 PERCENTAGE_PATTERN = re.compile(r'\[download\]\s+([0-9.]+)%')
 
 
@@ -100,7 +100,40 @@ def build_ytdlp_command(option_idx: int, url: str) -> list:
     return [ytdlp_exe_path] + specific_args + ["--", url]
 
 
-def run_download_subprocess(cmd: list, log_callback, speed_callback=None, progress_callback=None) -> int:
+def terminate_process_tree(process: subprocess.Popen | None) -> None:
+    if process is None or process.poll() is not None:
+        return
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+            timeout=5,
+        )
+    except Exception:
+        try:
+            process.terminate()
+            process.wait(timeout=2)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+
+def run_download_subprocess(
+    cmd: list,
+    log_callback,
+    speed_callback=None,
+    progress_callback=None,
+    cancel_event=None,
+    process_callback=None,
+) -> int:
+    if cancel_event is not None and cancel_event.is_set():
+        return -1
+
     startupinfo = subprocess.STARTUPINFO()
     startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
 
@@ -110,29 +143,45 @@ def run_download_subprocess(cmd: list, log_callback, speed_callback=None, progre
         stderr=subprocess.STDOUT,
         text=True,
         startupinfo=startupinfo,
-        errors='replace'
+        errors='replace',
+        shell=False,
     )
+    if process_callback:
+        process_callback(process)
 
-    while True:
-        line = process.stdout.readline()
-        if not line and process.poll() is not None:
-            break
-        if line:
-            text_line = line.strip()
-            text_line = ''.join(c for c in text_line if c.isprintable() or c in '\n\r\t')
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                terminate_process_tree(process)
+                break
 
-            if speed_callback:
-                match_v = SPEED_PATTERN.search(text_line)
-                if match_v:
-                    speed_callback(match_v.group(1))
+            line = process.stdout.readline()
+            if not line and process.poll() is not None:
+                break
+            if line:
+                text_line = line.strip()
+                text_line = ''.join(c for c in text_line if c.isprintable() or c in '\n\r\t')
 
-            if progress_callback:
-                match_p = PERCENTAGE_PATTERN.search(text_line)
-                if match_p:
-                    progress_callback(float(match_p.group(1)))
+                if speed_callback:
+                    match_v = SPEED_PATTERN.search(text_line)
+                    if match_v:
+                        speed_callback(match_v.group(1))
 
-            if log_callback:
-                log_callback(text_line)
+                if progress_callback:
+                    match_p = PERCENTAGE_PATTERN.search(text_line)
+                    if match_p:
+                        progress_callback(float(match_p.group(1)))
 
-    process.wait()
-    return process.returncode
+                if log_callback:
+                    log_callback(text_line)
+
+        process.wait()
+        return process.returncode
+    finally:
+        if process_callback:
+            process_callback(None)
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except Exception:
+                pass

@@ -2,6 +2,7 @@ import os
 import sys
 import datetime
 import multiprocessing
+import threading
 
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QEvent, QPointF, QSize
 from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QPen, QBrush, QPolygonF
@@ -35,6 +36,7 @@ from downloader import (
     build_ytdlp_command,
     run_download_subprocess,
     get_target_dir_for_option,
+    terminate_process_tree,
 )
 from updater import (
     LOCAL_VERSION,
@@ -449,13 +451,13 @@ QComboBox::down-arrow {
 
 QComboBox QAbstractItemView {
     background-color: #0a0a0a;
-    color: #e5e5e5;
+    color: #dddddd;
     border: 1px solid #1f1f1f;
     border-radius: 4px;
     max-height: 200px;
     selection-background-color: #8a1a1a;
-    selection-color: #e5e5e5;
-    outline: 0;
+    selection-color: #dddddd;
+    outline: 0; 
     padding: 4px;
 }
 
@@ -642,11 +644,25 @@ class DownloadWorker(QThread):
     progress_updated = Signal(float)
     speed_updated = Signal(str)
     log_received = Signal(str)
-    finished = Signal(int)
+    download_finished = Signal(int)
 
     def __init__(self, cmd: list, parent=None):
         super().__init__(parent)
         self.cmd = cmd
+        self._cancel_event = threading.Event()
+        self._process_lock = threading.Lock()
+        self._process = None
+
+    def _set_process(self, proc):
+        with self._process_lock:
+            self._process = proc
+
+    def stop(self):
+        self._cancel_event.set()
+        with self._process_lock:
+            proc = self._process
+        if proc is not None:
+            terminate_process_tree(proc)
 
     def run(self):
         try:
@@ -655,11 +671,17 @@ class DownloadWorker(QThread):
                 log_callback=self.log_received.emit,
                 speed_callback=self.speed_updated.emit,
                 progress_callback=self.progress_updated.emit,
+                cancel_event=self._cancel_event,
+                process_callback=self._set_process,
             )
-            self.finished.emit(returncode)
+            if self._cancel_event.is_set():
+                self.download_finished.emit(-2)
+            else:
+                self.download_finished.emit(returncode)
         except Exception as e:
-            self.log_received.emit(f"CRITICAL_ERROR::{e}")
-            self.finished.emit(-1)
+            if not self._cancel_event.is_set():
+                self.log_received.emit(f"CRITICAL_ERROR::{e}")
+            self.download_finished.emit(-1)
 
 
 class YtDlpUpdateWorker(QThread):
@@ -667,12 +689,35 @@ class YtDlpUpdateWorker(QThread):
     update_finished = Signal(int)
     error_occurred = Signal(str)
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._cancel_event = threading.Event()
+        self._process_lock = threading.Lock()
+        self._process = None
+
+    def _set_process(self, proc):
+        with self._process_lock:
+            self._process = proc
+
+    def stop(self):
+        self._cancel_event.set()
+        with self._process_lock:
+            proc = self._process
+        if proc is not None:
+            terminate_process_tree(proc)
+
     def run(self):
         try:
-            returncode = run_ytdlp_updater(log_callback=self.log_received.emit)
-            self.update_finished.emit(returncode)
+            returncode = run_ytdlp_updater(
+                log_callback=self.log_received.emit,
+                cancel_event=self._cancel_event,
+                process_callback=self._set_process,
+            )
+            if not self._cancel_event.is_set():
+                self.update_finished.emit(returncode)
         except Exception as e:
-            self.error_occurred.emit(str(e))
+            if not self._cancel_event.is_set():
+                self.error_occurred.emit(str(e))
 
 
 class AppUpdateCheckWorker(QThread):
@@ -708,9 +753,13 @@ class EventMelodyWorker(QThread):
         super().__init__(parent)
         self.birth_d = birth_d
         self.birth_m = birth_m
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        self._stop_event.set()
 
     def run(self):
-        check_and_play_event_melody(self.birth_d, self.birth_m)
+        check_and_play_event_melody(self.birth_d, self.birth_m, stop_event=self._stop_event)
 
 
 class SoundAlertWorker(QThread):
@@ -863,6 +912,7 @@ class YisukmDownloaderWindow(QMainWindow):
         self.current_lang = "EN"
         self.is_topmost = False
         self.is_downloading = False
+        self._is_closing = False
         self.download_worker = None
         self.ytdlp_update_worker = None
         self.app_update_check_worker = None
@@ -1095,9 +1145,27 @@ class YisukmDownloaderWindow(QMainWindow):
     def clear_log(self):
         self.txt_console.clear()
 
+    def _attach_worker_cleanup(self, attr_name: str, worker: QThread):
+        def _on_thread_finished():
+            if getattr(self, attr_name, None) is worker:
+                setattr(self, attr_name, None)
+            worker.deleteLater()
+
+        worker.finished.connect(_on_thread_finished)
+
     def _play_sound_alert(self):
-        self.sound_worker = SoundAlertWorker(self)
-        self.sound_worker.start()
+        if self._is_closing:
+            return
+        if self.sound_worker is not None:
+            try:
+                if self.sound_worker.isRunning():
+                    return
+            except RuntimeError:
+                self.sound_worker = None
+        worker = SoundAlertWorker(self)
+        self.sound_worker = worker
+        self._attach_worker_cleanup("sound_worker", worker)
+        worker.start()
 
     def load_app_config(self):
         if not os.path.exists(config_file_path):
@@ -1128,13 +1196,15 @@ class YisukmDownloaderWindow(QMainWindow):
 
             birth_d = int(day_txt)
             birth_m = int(month_txt)
-            self.melody_worker = EventMelodyWorker(birth_d, birth_m, self)
-            self.melody_worker.start()
+            worker = EventMelodyWorker(birth_d, birth_m, self)
+            self.melody_worker = worker
+            self._attach_worker_cleanup("melody_worker", worker)
+            worker.start()
         except Exception:
             pass
 
     def start_download_thread(self):
-        if self.is_downloading:
+        if self.is_downloading or self._is_closing:
             return
 
         data = LANGUAGES[self.current_lang]
@@ -1156,12 +1226,14 @@ class YisukmDownloaderWindow(QMainWindow):
         self.log(data["logs"][idx])
 
         cmd = build_ytdlp_command(idx, clean_url)
-        self.download_worker = DownloadWorker(cmd, self)
-        self.download_worker.log_received.connect(self._on_worker_log)
-        self.download_worker.speed_updated.connect(self._on_worker_speed)
-        self.download_worker.progress_updated.connect(self._on_worker_progress)
-        self.download_worker.finished.connect(self._on_download_finished)
-        self.download_worker.start()
+        worker = DownloadWorker(cmd, self)
+        self.download_worker = worker
+        self._attach_worker_cleanup("download_worker", worker)
+        worker.log_received.connect(self._on_worker_log)
+        worker.speed_updated.connect(self._on_worker_speed)
+        worker.progress_updated.connect(self._on_worker_progress)
+        worker.download_finished.connect(self._on_download_finished)
+        worker.start()
 
     def _on_worker_log(self, msg: str):
         data = LANGUAGES[self.current_lang]
@@ -1199,31 +1271,45 @@ class YisukmDownloaderWindow(QMainWindow):
         os.startfile(target_dir)
 
     def update_ytdlp_binary(self):
-        if self.ytdlp_update_worker and self.ytdlp_update_worker.isRunning():
+        if self._is_closing:
             return
+        if self.ytdlp_update_worker is not None:
+            try:
+                if self.ytdlp_update_worker.isRunning():
+                    return
+            except RuntimeError:
+                self.ytdlp_update_worker = None
 
         data = LANGUAGES[self.current_lang]
         self.clear_log()
         self.log(data["msg_update"])
 
-        self.ytdlp_update_worker = YtDlpUpdateWorker(self)
-        self.ytdlp_update_worker.log_received.connect(self.log)
-        self.ytdlp_update_worker.update_finished.connect(self._on_ytdlp_update_finished)
-        self.ytdlp_update_worker.error_occurred.connect(
+        worker = YtDlpUpdateWorker(self)
+        self.ytdlp_update_worker = worker
+        self._attach_worker_cleanup("ytdlp_update_worker", worker)
+        worker.log_received.connect(self.log)
+        worker.update_finished.connect(self._on_ytdlp_update_finished)
+        worker.error_occurred.connect(
             lambda err: self.log(f"{LANGUAGES[self.current_lang]['err_update']}{err}")
         )
-        self.ytdlp_update_worker.start()
+        worker.start()
 
     def _on_ytdlp_update_finished(self, returncode: int):
         if returncode == 0:
             self._play_sound_alert()
 
     def check_app_updates(self):
-        self.app_update_check_worker = AppUpdateCheckWorker(self)
-        self.app_update_check_worker.update_available.connect(self.prompt_app_update)
-        self.app_update_check_worker.start()
+        if self._is_closing:
+            return
+        worker = AppUpdateCheckWorker(self)
+        self.app_update_check_worker = worker
+        self._attach_worker_cleanup("app_update_check_worker", worker)
+        worker.update_available.connect(self.prompt_app_update)
+        worker.start()
 
     def prompt_app_update(self, remote_version: str, installer_url: str):
+        if self._is_closing:
+            return
         data = LANGUAGES[self.current_lang]
         ans = QMessageBox.question(
             self,
@@ -1236,16 +1322,56 @@ class YisukmDownloaderWindow(QMainWindow):
             self.clear_log()
             self.log(data["app_update_downloading"])
 
-            self.app_update_download_worker = AppUpdateDownloadWorker(installer_url, self)
-            self.app_update_download_worker.download_finished.connect(QApplication.quit)
-            self.app_update_download_worker.error_occurred.connect(
+            worker = AppUpdateDownloadWorker(installer_url, self)
+            self.app_update_download_worker = worker
+            self._attach_worker_cleanup("app_update_download_worker", worker)
+            worker.download_finished.connect(QApplication.quit)
+            worker.error_occurred.connect(
                 lambda err: self.log(f"{LANGUAGES[self.current_lang]['app_update_failed']}{err}")
             )
-            self.app_update_download_worker.start()
+            worker.start()
+
+    def closeEvent(self, event):
+        self._is_closing = True
+
+        for worker in (self.download_worker, self.ytdlp_update_worker, self.melody_worker):
+            if worker is not None:
+                try:
+                    if worker.isRunning():
+                        worker.stop()
+                except RuntimeError:
+                    pass
+
+        for attr_name, timeout_ms in (
+            ("download_worker", 3000),
+            ("ytdlp_update_worker", 2000),
+            ("melody_worker", 1500),
+            ("sound_worker", 1500),
+            ("app_update_check_worker", 1500),
+            ("app_update_download_worker", 2000),
+        ):
+            worker = getattr(self, attr_name, None)
+            if worker is not None:
+                try:
+                    if worker.isRunning():
+                        worker.wait(timeout_ms)
+                except RuntimeError:
+                    pass
+
+        super().closeEvent(event)
+
+
+def _create_app_mutex():
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.CreateMutexW(None, False, "dlp_yisk_InstanceMutex")
+    except Exception:
+        return None
 
 
 def main():
     multiprocessing.freeze_support()
+    _app_mutex = _create_app_mutex()
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(DARK_QSS)

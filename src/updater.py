@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import ssl
 import subprocess
 import tempfile
@@ -16,12 +17,35 @@ def _create_ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
-def _parse_version(version_str: str) -> tuple[int, ...]:
-    cleaned = version_str.strip().lstrip("vV")
-    return tuple(map(int, cleaned.split(".")))
+def _parse_version(version_str: str) -> tuple[tuple[int, ...], int, str]:
+    cleaned = str(version_str or "").strip().lstrip("vV")
+    core_and_pre = cleaned.split("+", 1)[0]
+    if "-" in core_and_pre:
+        core_part, pre_part = core_and_pre.split("-", 1)
+        is_stable = 0
+    else:
+        core_part, pre_part = core_and_pre, ""
+        is_stable = 1
+
+    nums = tuple(int(n) for n in re.findall(r"\d+", core_part))
+    if not nums:
+        nums = (0,)
+    return nums, is_stable, pre_part.lower()
 
 
-def update_ytdlp_binary(log_callback) -> int:
+def _is_newer_version(remote_version: str, current_version: str) -> bool:
+    r_nums, r_stable, r_pre = _parse_version(remote_version)
+    c_nums, c_stable, c_pre = _parse_version(current_version)
+    max_len = max(len(r_nums), len(c_nums))
+    r_padded = r_nums + (0,) * (max_len - len(r_nums))
+    c_padded = c_nums + (0,) * (max_len - len(c_nums))
+    return (r_padded, r_stable, r_pre) > (c_padded, c_stable, c_pre)
+
+
+def update_ytdlp_binary(log_callback, cancel_event=None, process_callback=None) -> int:
+    if cancel_event is not None and cancel_event.is_set():
+        return -1
+
     cmd = [ytdlp_exe_path, "-U"]
     startupinfo = subprocess.STARTUPINFO()
     startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -35,16 +59,32 @@ def update_ytdlp_binary(log_callback) -> int:
         errors='replace',
         shell=False
     )
+    if process_callback:
+        process_callback(process)
 
-    while True:
-        line = process.stdout.readline()
-        if not line and process.poll() is not None:
-            break
-        if line and log_callback:
-            log_callback(line.strip())
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                from downloader import terminate_process_tree
+                terminate_process_tree(process)
+                break
 
-    process.wait()
-    return process.returncode
+            line = process.stdout.readline()
+            if not line and process.poll() is not None:
+                break
+            if line and log_callback:
+                log_callback(line.strip())
+
+        process.wait()
+        return process.returncode
+    finally:
+        if process_callback:
+            process_callback(None)
+        if process.stdout is not None:
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
 
 
 def check_latest_release(current_version: str = LOCAL_VERSION) -> tuple[bool, str, str]:
@@ -74,10 +114,7 @@ def check_latest_release(current_version: str = LOCAL_VERSION) -> tuple[bool, st
 
     has_update = False
     if installer_url:
-        try:
-            has_update = _parse_version(remote_version) > _parse_version(current_version)
-        except Exception:
-            has_update = remote_version > current_version
+        has_update = _is_newer_version(remote_version, current_version)
 
     return has_update, remote_version, installer_url
 
